@@ -138,7 +138,7 @@ Others got here first, so here's the honest lay of the land:
 
 ## Known limits
 
-- **macOS 26.** I measured Mission Control's layout on macOS 26 (Tahoe): a 72-point bar collapsed, 164 points expanded. Other versions may put the names a few points off, or skip them.
+- **macOS 26 and 27.2.** On macOS 26 the names line up with what the Dock reports to accessibility. macOS 27.2 moved the bar into WindowManager, which reports nothing, so there the add-on finds the bar's window and reads the labels' white text from a snapshot (measured 2026-12-03 on one display). Other versions may put the names a few points off, or skip them and leave the plain labels.
 - **Two permissions.** Accessibility lets Hammerspoon read window titles, see where Mission Control puts each label, and watch for the click or key that closes it. Screen Recording lets it sample the bar's colour so each name blends in. Without Screen Recording, the chips can't match the bar's colour.
 - **Visit first.** Hammerspoon only sees windows on desktops you've visited since it started. Names are saved, so the last known name shows until you visit that desktop again.
 - **One display.** I built and tested this with one display. Several displays aren't handled yet.

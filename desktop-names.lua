@@ -42,7 +42,7 @@ local SETTINGS = {
 }
 
 local M = {}
-M.version = "0.1.1"
+M.version = "0.1.3"
 M.settings = SETTINGS
 
 -- load extensions now, not on first use inside Mission Control: a lazy load prints a
@@ -259,6 +259,70 @@ local function screenAt(f)
   end
 end
 
+-- macOS 27.2 moved the bar out of the Dock into WindowManager, which shows nothing to
+-- accessibility. There the bar is found as a window named "Spaces Bar", and its labels
+-- by finding their white text in a snapshot. Measured on macOS 27.2 (2026-12-03),
+-- collapsed bar: label text y 56–68pt, the current desktop's pill 12pt around the text
+-- from y 48 to 72. The window list is slow (tens of ms), so it's read at most every
+-- WM_EVERY seconds.
+-- Expanded (pointer on the bar) the labels sit under the thumbnails, text y 153–160pt.
+-- A label is clean white text with nothing bright just above or below it (`clear`
+-- rows); thumbnails fail that, so a row with exactly one clean label per desktop says
+-- which view the bar shows. Anything within WM_EDGE of the screen's sides (floating
+-- widgets) is left out.
+local WM_COLLAPSED = { rows = { 59, 65 }, clear = { 52, 71 }, y = 48, h = 24, gap = 12 }
+local WM_EXPANDED = { rows = { 155, 160 }, clear = { 149, 165 }, y = 146, h = 21, gap = 14 }
+local WM_EVERY, WM_EXPANDED_H, WM_EDGE = 0.3, 170, 60
+local wm = { at = 0, wins = {} }
+
+local function wmBarWindows()
+  local now = hs.timer.secondsSinceEpoch()
+  if now - wm.at < WM_EVERY then return wm.wins end
+  wm.at, wm.wins = now, {}
+  for _, w in ipairs(hs.window.list(false) or {}) do
+    local b = w.kCGWindowBounds
+    if w.kCGWindowOwnerName == "WindowManager" and w.kCGWindowName == "Spaces Bar" and b then
+      table.insert(wm.wins, { x = b.X, y = b.Y, w = b.Width, h = b.Height })
+    end
+  end
+  local took = hs.timer.secondsSinceEpoch() - now
+  if took > 0.02 then dlog(string.format("window list took %.0fms", took * 1000)) end
+  return wm.wins
+end
+
+local function bright(c) return c and c.red > 0.88 and c.green > 0.88 and c.blue > 0.88 end
+
+-- each label's rect, left to right, or nil unless exactly `count` clean labels were found
+local function wmScanBand(scr, bar, count, band)
+  local f, rows, clear = scr:fullFrame(), band.rows, band.clear
+  local top = math.min(rows[1], clear[1]) - 1
+  local img = scr:snapshot({ x = bar.x - f.x, y = bar.y - f.y + top, w = bar.w,
+    h = math.max(rows[#rows], clear[#clear]) - top + 2 })
+  if not img then return nil end
+  local k = img:size().w / bar.w
+  local function at(x, row) return img:colorAt({ x = math.floor(x * k), y = math.floor((row - top) * k) }) end
+  local runs = {}
+  for x = WM_EDGE, bar.w - 1 - WM_EDGE do
+    for _, row in ipairs(rows) do
+      if bright(at(x, row)) then
+        local last = runs[#runs]
+        if last and x - last.b <= band.gap then last.b = x else table.insert(runs, { a = x, b = x }) end
+        break
+      end
+    end
+  end
+  if #runs ~= count then return nil end
+  local rects = {}
+  for i, r in ipairs(runs) do
+    if r.b - r.a < 10 or r.b - r.a > 240 then return nil end
+    for x = r.a, r.b do
+      for _, row in ipairs(clear) do if bright(at(x, row)) then return nil end end
+    end
+    rects[i] = { x = bar.x + r.a - 4, y = bar.y + band.y, w = r.b - r.a + 8, h = band.h }
+  end
+  return rects
+end
+
 -- per bar: screen, bar height, button frames, and a signature that changes whenever
 -- any of them does
 local function readBars()
@@ -280,6 +344,46 @@ local function readBars()
         sig = table.concat(sig, " ") })
     end
   end
+  if #out > 0 then return out end
+  -- WindowManager's bar. Our names cover the labels of the view they're drawn in, so
+  -- while drawn they're held, and every other tick the other view's row is checked.
+  -- The pointer arriving on the collapsed bar (it's about to expand) hides the names at
+  -- once for a fresh look, so they never sit over growing thumbnails; the scan decides
+  -- the view. (Leaving the expanded bar isn't a signal: it stays expanded a while.)
+  wm.tick = (wm.tick or 0) + 1
+  local mouse = hs.mouse.absolutePosition()
+  for _, bar in ipairs(wmBarWindows()) do
+    local scr = screenAt(bar)
+    if scr then
+      local id = scr:getUUID()
+      mc.disp[id] = mc.disp[id] or { chips = {} }
+      local d = mc.disp[id]
+      local count = #(hs.spaces.spacesForScreen(scr) or {})
+      local held = d.drawn and d.wmRects or nil
+      local over = mouse.x >= bar.x and mouse.x < bar.x + bar.w and mouse.y >= bar.y
+      local inZone = over and not d.wmExpanded and mouse.y < bar.y + 80
+      local drop = held and inZone and not d.wmInZone
+      d.wmInZone = inZone
+      local rects, expanded
+      if drop then
+        d.wmRects = nil
+      elseif held then
+        rects, expanded = held, d.wmExpanded
+        if wm.tick % 2 == 0 then
+          local other = wmScanBand(scr, bar, count, expanded and WM_COLLAPSED or WM_EXPANDED)
+          if other then rects, expanded = other, not expanded end
+        end
+      else
+        rects = wmScanBand(scr, bar, count, WM_EXPANDED)
+        expanded = rects ~= nil
+        rects = rects or wmScanBand(scr, bar, count, WM_COLLAPSED)
+      end
+      local sig = { "wm", expanded and "e" or "c" }
+      for _, r in ipairs(rects or {}) do sig[#sig + 1] = string.format("%.0f,%.0f,%.0f", r.x, r.y, r.w) end
+      table.insert(out, { scr = scr, id = id, barH = expanded and WM_EXPANDED_H or COLLAPSED_H, frames = rects or {},
+        direct = true, pending = rects == nil, sig = table.concat(sig, " ") })
+    end
+  end
   return out
 end
 
@@ -293,13 +397,13 @@ end
 local function hideDisplay(id)
   local d = disp(id)
   for i in pairs(d.chips) do if mc.pool[id .. ":" .. i] then mc.pool[id .. ":" .. i]:hide() end end
-  d.chips, d.drawn = {}, false
+  d.chips, d.drawn, d.wmRects = {}, false, nil
 end
 
 local function hideAll()
   if mc.drawn then dlog("hide") end
   for _, c in pairs(mc.pool) do c:hide() end
-  for _, d in pairs(mc.disp) do d.chips, d.drawn, d.sig = {}, false, nil end
+  for _, d in pairs(mc.disp) do d.chips, d.drawn, d.sig, d.wmRects = {}, false, nil, nil end
   mc.drawn = false
 end
 
@@ -327,8 +431,10 @@ local function fit(name, maxW, expanded)
   return text, size, 1, measure(text, size)
 end
 
--- where each native label sits; expanded labels are measured at their larger size
-local function labelRects(barH, frames)
+-- where each native label sits; expanded labels are measured at their larger size.
+-- WindowManager's bar (direct) already gives the labels' rects.
+local function labelRects(barH, frames, direct)
+  if direct then return frames, barH > COLLAPSED_H + 8 end
   local expanded, rects = barH > COLLAPSED_H + 8, {}
   for i, f in ipairs(frames) do
     if expanded then
@@ -346,14 +452,15 @@ local function layout(B)
   local scr = B.scr
   local spaces = hs.spaces.spacesForScreen(scr) or {}
   local cur = hs.spaces.activeSpaceOnScreen(scr)
-  local rects, expanded = labelRects(B.barH, B.frames)
+  local rects, expanded = labelRects(B.barH, B.frames, B.direct)
   local origin = scr:fullFrame()
   local keys = {}
   for i, r in ipairs(rects) do
     keys[i] = string.format("%s%s%d%s", B.id:sub(1, 8), expanded and "e" or "c",
       math.floor((r.x - origin.x + r.w / 2) / 8), (not expanded and spaces[i] == cur) and "h" or "")
   end
-  return { scr = scr, id = B.id, origin = origin, spaces = spaces, rects = rects, expanded = expanded, keys = keys }
+  return { scr = scr, id = B.id, origin = origin, spaces = spaces, rects = rects, expanded = expanded, keys = keys,
+    direct = B.direct }
 end
 
 local function allCached(L)
@@ -418,11 +525,12 @@ local function draw(L)
     end
   end
   d.drawn, mc.drawn, mc.drewAt = true, true, hs.timer.secondsSinceEpoch()
+  if L.direct then d.wmRects, d.wmExpanded = L.rects, L.expanded end
   dlog(string.format("draw %s names expanded=%s", L.id:sub(1, 8), tostring(L.expanded)))
 end
 
 local function follow(B)
-  local d, rects = disp(B.id), labelRects(B.barH, B.frames)
+  local d, rects = disp(B.id), labelRects(B.barH, B.frames, B.direct)
   for i, chip in pairs(d.chips) do
     if rects[i] then mc.pool[B.id .. ":" .. i]:frame(chipFrame(rects[i], chip)) end
   end
@@ -432,6 +540,11 @@ local onClose
 
 local function tickDisplay(B, now)
   local d = disp(B.id)
+  if B.pending then                             -- WindowManager's labels not found (yet)
+    if d.drawn then dlog("pending " .. B.sig) end
+    d.sig = nil
+    return hideDisplay(B.id)
+  end
   local expanded = B.barH > COLLAPSED_H + 8
   local topY = math.huge
   for _, f in ipairs(B.frames) do topY = math.min(topY, f.y) end
@@ -583,7 +696,7 @@ local function reconcile()
     resetSession()
     watchDock()
   end
-  if #spacesBars() > 0 then
+  if #spacesBars() > 0 or #wmBarWindows() > 0 then
     if not mc.timer or not mc.timer:running() then onOpen() end
     if not mc.input:isEnabled() then mc.input:start() end
   elseif mc.timer then

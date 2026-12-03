@@ -203,3 +203,34 @@ Each display's front desktop learns its name only from windows on that display.
 Validation: both regression tests updated and passing under Hammerspoon's Lua; the
 module loads with no errors after a restart. Not yet seen live in Mission Control with
 the monitor attached.
+
+
+## 2026-12-03: v0.1.3, macOS 27.2
+
+Reported: "looks like desktop renamer stopped working". Restarting Hammerspoon, which
+fixed every earlier report, changed nothing.
+
+Cause: the macOS 27.2 update (installed 2026-11-26) moved Mission Control's bar out of
+the Dock into WindowManager. The Dock no longer has the `mc` element or posts the
+AXExpose notifications, and WindowManager reports nothing to accessibility: asking for
+the element under a label returns the window behind it. The add-on never saw Mission
+Control open, so it never drew a name.
+
+Changed: when the Dock has no bar, the add-on looks for WindowManager's on-screen
+window named "Spaces Bar" (via `hs.window.list`, read at most every 0.3s). It finds
+the labels by their white text in a snapshot of the bar: collapsed text on y 56–68pt,
+expanded text under the thumbnails on y 153–160pt. A row counts only if it has exactly
+one label per desktop and nothing bright just above or below each label, which
+thumbnails fail. That test, not the pointer, decides which view the bar shows. The
+pointer reaching the collapsed bar hides the names at once, so they never sit over
+growing thumbnails. A 60pt margin at each screen edge keeps floating widgets out of
+the count. The Dock path stays first, so macOS 26 works as before.
+
+Validation: on the owner's Mac (macOS 27.2, one display, three desktops), names draw
+about 0.5s after opening in both views, checked through the debug trace and against
+a screen recording. A recording showed collapsed names left over the expanded
+thumbnails, then a thumbnail row read as labels. Both are fixed by the clean-label
+test, which was replayed on that recording's frames. Not tested: external monitors on
+27.2, light wallpapers that could put white behind the labels. The regression tests
+in `tests/` weren't run this round (they go through `hs -c`, which wedged
+Hammerspoon's IPC twice during this session).
